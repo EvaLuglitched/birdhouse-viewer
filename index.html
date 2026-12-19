@@ -113,10 +113,14 @@
     .pn-intro, .views button.pn-pop{animation:none}
     .pn-fill{display:none} .pn-lbl > span + span{display:none} button:hover > .pn-lbl > span:first-child{transform:none}
   }
+  /* embedded in the portfolio page: line the title and view pills up with the page's left text edge */
+  .embed .title{left:0} .embed .views{left:0}
+  .embed .title h1, .embed .title p{margin-left:0; padding-left:0}
 </style>
 </head>
 <body>
 <div id="stage">
+  <script>if (window.self !== window.top) document.documentElement.classList.add('embed');</script>
   <div class="title"><h1>Interact with model</h1><p id="hint">drag to orbit, pinch or ⌘ + scroll to zoom</p></div>
   <div class="models" id="models" role="group" aria-label="Model">
     <button data-model="birdhouse" aria-pressed="true">Birdhouse</button>
@@ -295,6 +299,141 @@ const dMat = new THREE.ShaderMaterial({
     }`, depthTest: false, depthWrite: false, toneMapped: false });
 const dScene = new THREE.Scene(); dScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), dMat));
 
+// ---------------- technical drawing : white paper, line weights, dashed hidden lines for the parts inside ----------------
+const TD = { ink: 0x1b1b1d, hid: 0x8a8f8f, wSil: .8, wIn: .45, crease: .45, hidA: .55, dash: 7.0 };
+const tMat = new THREE.ShaderMaterial({
+  uniforms: { nA:{value:null}, dA:{value:null}, iA:{value:null}, nI:{value:null}, dI:{value:null}, iI:{value:null},
+    res:{value:new THREE.Vector2()}, pr:{value:1}, cn:{value:.05}, cf:{value:400},
+    ink:{value:new THREE.Color(TD.ink)}, hid:{value:new THREE.Color(TD.hid)}, wSil:{value:TD.wSil}, wIn:{value:TD.wIn}, crease:{value:TD.crease}, hidA:{value:TD.hidA}, dash:{value:TD.dash} },
+  vertexShader: 'void main(){ gl_Position = vec4(position.xy, 0.0, 1.0); }',
+  fragmentShader: `
+    #include <packing>
+    uniform sampler2D nA, dA, iA, nI, dI, iI; uniform vec2 res; uniform float pr, cn, cf, wSil, wIn, crease, hidA, dash; uniform vec3 ink, hid;
+    float vz(sampler2D d, vec2 uv){ return -perspectiveDepthToViewZ(texture2D(d, uv).r, cn, cf); }
+    // x: outline (object vs background, or a big depth jump)   y: part boundary or sharp crease
+    vec2 edges(sampler2D n, sampler2D d, sampler2D idt, vec2 uv, float R){
+      vec4 ic = texture2D(idt, uv); bool fc = ic.a > .5; vec3 nc = texture2D(n, uv).rgb * 2.0 - 1.0; float zc = vz(d, uv);
+      float sil = 0.0, inr = 0.0;
+      for (int k = 0; k < 12; k++) { float a = 6.2831853 * float(k) / 12.0; vec2 o = vec2(cos(a), sin(a)) * R / res;
+        vec4 is = texture2D(idt, uv + o); bool fs = is.a > .5; if (!fc && !fs) continue;
+        if (fc != fs) { sil += 1.0; continue; }
+        float zs = vz(d, uv + o);
+        if (abs(zc - zs) > .015 * zc + .06) { sil += 1.0; continue; }
+        if (distance(ic.rgb, is.rgb) > .002) { inr += 1.0; continue; }
+        vec3 ns = texture2D(n, uv + o).rgb * 2.0 - 1.0; if (dot(normalize(nc), normalize(ns)) < crease) inr += 1.0; }
+      return clamp(vec2(sil, inr) / 12.0 * 2.0, 0.0, 1.0); }
+    void main(){
+      vec2 uv = gl_FragCoord.xy / res;
+      vec3 c = vec3(1.0);
+      // hidden lines: edges of the inner parts where something else is in front of them, dashed
+      vec4 ii = texture2D(iI, uv);
+      if (ii.a > .5) {
+        float zi = vz(dI, uv), za = vz(dA, uv);
+        if (zi > za + .03) {
+          vec2 h = edges(nI, dI, iI, uv, wIn * pr);
+          float d = step(.45, fract((gl_FragCoord.x + gl_FragCoord.y) / (dash * pr)));
+          c = mix(c, hid, max(h.x, h.y) * d * hidA);
+        }
+      }
+      // visible lines: heavier outlines, thin part boundaries and creases
+      float sil = edges(nA, dA, iA, uv, wSil * pr).x;
+      float inr = edges(nA, dA, iA, uv, wIn * pr).y;
+      c = mix(c, ink, max(sil, inr * .85));
+      gl_FragColor = linearToOutputTexel(vec4(c, 1.0));
+    }`, depthTest: false, depthWrite: false, toneMapped: false });
+const tScene = new THREE.Scene(); tScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), tMat));
+const isShell = m => !!m.userData.shell || (MODELS[model].shellMats || []).includes(m.userData.mat);
+const isInner = m => !isShell(m);
+function renderTech() {
+  const sz = renderer.getDrawingBufferSize(new THREE.Vector2()), w = sz.x, h = sz.y;
+  const pass = (rt, mat, vis) => { parts.forEach(m => { m.visible = vis(m); m.material = mat(m); });
+    renderer.setRenderTarget(rt); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.render(scene, camera); };
+  const all = () => true;
+  pass(target('tnA', w, h, true, false), () => normalMat, all);
+  pass(target('tiA', w, h, false, false), m => m.userData.id, all);
+  pass(target('tnI', w, h, true, false), () => normalMat, isInner);
+  pass(target('tiI', w, h, false, false), m => m.userData.id, isInner);
+  parts.forEach(m => { m.visible = true; });
+  renderer.setRenderTarget(null); renderer.setClearColor(0xffffff, 1);
+  const u = tMat.uniforms;
+  u.nA.value = dRT.tnA.texture; u.dA.value = dRT.tnA.depthTexture; u.iA.value = dRT.tiA.texture;
+  u.nI.value = dRT.tnI.texture; u.dI.value = dRT.tnI.depthTexture; u.iI.value = dRT.tiI.texture;
+  u.res.value.set(w, h); u.pr.value = renderer.getPixelRatio(); u.cn.value = camera.near; u.cf.value = camera.far;
+  renderer.render(tScene, quadCam);
+}
+
+// ---------------- film x-ray : same recipe as the Sand Sky X光 technical sheets ----------------
+// tau = sum(mu * thickness) per ray; unsharp mask on tau; I = exp(-tau); cool grey film tone; faint outlines of shells and of the parts inside them.
+const XF = { sharp: 1.2, bg: 1.0, vig: 0.0, cool: 1.0, lite: [1.0, 1.0, 1.0], dark: [.02, .03, .03], inkIn: .22, inkSh: .34 };
+const fRT = () => new THREE.WebGLRenderTarget(4, 4, { type: floatBlend ? THREE.FloatType : THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+const bRT1 = fRT(), bRT2 = fRT();
+const blurMat = new THREE.ShaderMaterial({ uniforms: { t: { value: null }, dir: { value: new THREE.Vector2() } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+  fragmentShader: `uniform sampler2D t; uniform vec2 dir; varying vec2 vUv;
+    void main(){ float s = 0.0, w = 0.0; for (int i = -16; i <= 16; i++) { float k = exp(-float(i * i) / 32.0); s += k * max(texture2D(t, vUv + dir * float(i)).r, 0.0); w += k; }
+      gl_FragColor = vec4(s / w, 0.0, 0.0, 1.0); }`, depthTest: false, depthWrite: false, toneMapped: false });
+const blurScene = new THREE.Scene(); blurScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), blurMat));
+const xfMat = new THREE.ShaderMaterial({
+  uniforms: { t: { value: xRT.texture }, b: { value: null }, k: { value: 1 }, kk: { value: 1 }, sharp: { value: XF.sharp }, bgK: { value: XF.bg }, vig: { value: XF.vig }, cool: { value: XF.cool },
+    lite: { value: new THREE.Vector3(...XF.lite) }, dark: { value: new THREE.Vector3(...XF.dark) },
+    nIn: { value: null }, dIn: { value: null }, iIn: { value: null }, nSh: { value: null }, dSh: { value: null }, iSh: { value: null },
+    res: { value: new THREE.Vector2() }, R: { value: 1 }, cn: { value: .05 }, cf: { value: 400 }, inkIn: { value: XF.inkIn }, inkSh: { value: XF.inkSh } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+  fragmentShader: `
+    #include <packing>
+    uniform sampler2D t, b, nIn, dIn, iIn, nSh, dSh, iSh; uniform float k, kk, sharp, bgK, vig, cool, R, cn, cf, inkIn, inkSh; uniform vec3 lite, dark; uniform vec2 res;
+    varying vec2 vUv;
+    float vz(sampler2D d, vec2 uv){ return -perspectiveDepthToViewZ(texture2D(d, uv).r, cn, cf); }
+    float edges(sampler2D n, sampler2D d, sampler2D id, vec2 uv){
+      vec4 ic = texture2D(id, uv); bool fc = ic.a > .5; vec3 nc = texture2D(n, uv).rgb * 2.0 - 1.0; float zc = vz(d, uv); float e = 0.0;
+      for (int j = 0; j < 8; j++) { float a = 6.2831853 * float(j) / 8.0; vec2 o = vec2(cos(a), sin(a)) * R / res;
+        vec4 is = texture2D(id, uv + o); bool fs = is.a > .5; if (!fc && !fs) continue;
+        float ed = 0.0;
+        if (fc != fs) ed = 1.0;
+        else { if (distance(ic.rgb, is.rgb) > .002) ed = 1.0;
+          if (abs(zc - vz(d, uv + o)) > .03 * zc + .15) ed = 1.0;
+          vec3 ns = texture2D(n, uv + o).rgb * 2.0 - 1.0; if (dot(normalize(nc), normalize(ns)) < .35) ed = 1.0; }
+        e += ed; }
+      return clamp(e / 8.0 * 1.6, 0.0, 1.0); }
+    void main(){
+      float a = max(texture2D(t, vUv).r, 0.0) * k * kk, bl = texture2D(b, vUv).r * k * kk;
+      float tau = max(a + sharp * (a - bl), 0.0);
+      float v = exp(-tau);
+      vec3 c = mix(dark, lite, v); float mid = 4.0 * v * (1.0 - v); c += cool * mid * vec3(-0.035, 0.012, 0.018);
+      vec3 ink = vec3(20.0, 20.0, 22.0) / 255.0;
+      c = mix(c, ink, edges(nIn, dIn, iIn, vUv) * inkIn);
+      c = mix(c, ink, edges(nSh, dSh, iSh, vUv) * inkSh);
+      vec2 dd = vUv - 0.5; c *= bgK * (1.0 - vig * dot(dd, dd) * 2.0);
+      gl_FragColor = vec4(c, 1.0); }`,
+  depthTest: false, depthWrite: false, toneMapped: false });
+const xfScene = new THREE.Scene(); xfScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), xfMat));
+function renderFilm() {
+  const sz = renderer.getDrawingBufferSize(new THREE.Vector2()), w = sz.x, h = sz.y, pr = renderer.getPixelRatio();
+  if (xRT.width !== w || xRT.height !== h) xRT.setSize(w, h);
+  if (bRT1.width !== w || bRT1.height !== h) { bRT1.setSize(w, h); bRT2.setSize(w, h); }
+  xU.ref.value = camera.position.distanceTo(controls.target);
+  parts.forEach(m => { m.material = m.userData.absorb; });
+  renderer.setRenderTarget(xRT); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.render(scene, camera);
+  blurMat.uniforms.t.value = xRT.texture; blurMat.uniforms.dir.value.set(pr / w, 0); renderer.setRenderTarget(bRT1); renderer.render(blurScene, quadCam);
+  blurMat.uniforms.t.value = bRT1.texture; blurMat.uniforms.dir.value.set(0, pr / h); renderer.setRenderTarget(bRT2); renderer.render(blurScene, quadCam);
+  const pass = (rt, mat, vis) => { parts.forEach(m => { m.visible = vis(m); m.material = mat(m); });
+    renderer.setRenderTarget(rt); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.render(scene, camera); };
+  const shell = isShell, inner = isInner;
+  pass(target('nIn', w, h, true, false), () => normalMat, inner);
+  pass(target('iIn', w, h, false, false), m => m.userData.id, inner);
+  pass(target('nXs', w, h, true, false), () => normalMat, shell);
+  pass(target('iXs', w, h, false, false), m => m.userData.id, shell);
+  parts.forEach(m => { m.visible = true; });
+  renderer.setRenderTarget(null); renderer.setClearColor(0xffffff, 1);
+  const u = xfMat.uniforms;
+  u.kk.value = MODELS[model].filmK ?? .85;
+  u.b.value = bRT2.texture;
+  u.nIn.value = dRT.nIn.texture; u.dIn.value = dRT.nIn.depthTexture; u.iIn.value = dRT.iIn.texture;
+  u.nSh.value = dRT.nXs.texture; u.dSh.value = dRT.nXs.depthTexture; u.iSh.value = dRT.iXs.texture;
+  u.res.value.set(w, h); u.R.value = .7 * pr; u.cn.value = camera.near; u.cf.value = camera.far;
+  renderer.render(xfScene, quadCam);
+}
+
 const parts = [];
 let mode = 'xray';
 function renderXray() {
@@ -328,7 +467,7 @@ function renderDrawing() {
 // ---------------- UI ----------------
 // Each model: file, view presets (three.js coords, inches), parts left out of the "Overall" centring, x-ray density scale.
 const MODELS = {
-  birdhouse: { file: 'birdhouse.glb', mu: 1, fit: [.78, .98], exclude: m => m.userData.group === 'arm' || m.name === 'ex_ae1321ce' || m.name === 'ex_82824cd3',
+  birdhouse: { file: 'birdhouse.glb', mu: 1, filmK: .6, shellMats: ['shell', 'lime'], fit: [.78, .98], exclude: m => m.userData.group === 'arm' || m.name === 'ex_ae1321ce' || m.name === 'ex_82824cd3',
     views: {
       overall:{ label:'Overall', t:[0,45,-4], p:[32,58,38] },
       camera: { label:'Camera', t:[0,42.875,5.55], p:[1.6,43.7,9.4] },
@@ -340,7 +479,7 @@ const MODELS = {
       bay:    { label:'Charging bay', t:[0,39.25,-5.0], p:[2.2,37.9,-9.6] },
       rear:   { label:'Rear internals', t:[0,40.2,-4.1], p:[2.6,42.6,1.2] },
     } },
-  beeper: { file: 'beeper.glb', mu: 2.2, fit: [1.0, 1.0], explodeDir: [1, .5, .62], exclude: () => false,   // explodes along its depth: view the stack from the side
+  beeper: { file: 'beeper.glb', mu: 2.2, filmK: .6, shellMats: ['shell', 'grey'], fit: [1.0, 1.0], explodeDir: [1, .5, .62], exclude: () => false,   // explodes along its depth: view the stack from the side
     views: {
       overall: { label:'Overall', t:[1.96,0.6,0], p:[-1.4,3.0,8.6] },
       screen:  { label:'Screen', t:[1.96,0.6,0.1], p:[1.96,0.95,6.2] },
@@ -393,7 +532,7 @@ const setMode = m => {
 };
 document.getElementById('m-xray').onclick = () => setMode('xray');
 document.getElementById('m-draw').onclick = () => setMode('draw');
-document.getElementById('exp').oninput = e => { xMat.uniforms.k.value = e.target.value / 100; document.getElementById('expV').textContent = (e.target.value / 100).toFixed(1); needsRender = true; };
+document.getElementById('exp').oninput = e => { xMat.uniforms.k.value = e.target.value / 100; xfMat.uniforms.k.value = e.target.value / 100; document.getElementById('expV').textContent = (e.target.value / 100).toFixed(1); needsRender = true; };
 let explode = 0;
 document.getElementById('exl').oninput = e => {
   explode = e.target.value / 100; document.getElementById('exlV').textContent = e.target.value + '%';
@@ -469,7 +608,7 @@ renderer.setAnimationLoop(now => {
   if (settle > 0 && parts.length) { settle--; needsRender = true; }
   if (!needsRender || !parts.length) return;          // browsers already stop frames in hidden tabs / off-screen iframes
   needsRender = false;
-  mode === 'xray' ? renderXray() : renderDrawing();
+  mode === 'xray' ? renderFilm() : renderTech();
 });
 </script>
 <script type="module">
